@@ -3,7 +3,8 @@ name: Build & Installer
 on:
   push:
     branches: [main, master]
-    tags: ["v*"]
+    # 任意 tag（v1.0 或 1.0）都触发，保证打 tag 必定产出 Release
+    tags: ["**"]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -26,6 +27,26 @@ jobs:
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
+
+      - name: 缓存 vendor/ 中的 7za.exe
+        uses: actions/cache@v4
+        with:
+          path: vendor/7za.exe
+          key: 7za-extra-26.07
+
+      - name: 下载官方 7-Zip Extra 并提取 7za.exe（用于自动打包 ZIP）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path vendor -Force | Out-Null
+          if (Test-Path "vendor/7za.exe") { Write-Host "使用缓存的 7za.exe"; exit 0 }
+          $ver = "26.07"
+          $pkg = "$env:RUNNER_TEMP/7z-extra.7z"
+          curl.exe -L --fail --retry 3 -o $pkg "https://github.com/ip7z/7zip/releases/download/$ver/7z$($ver.Replace('.',''))-extra.7z"
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          & $sevenZip e $pkg "7za.exe" -ovendor -y
+          if (-not (Test-Path "vendor/7za.exe")) { throw "7za.exe 提取失败" }
+          Write-Host "7za.exe 就绪: $((Get-Item 'vendor/7za.exe').Length) 字节"
 
       - name: 安装 llvm-mingw (clang++ + windres)
         shell: pwsh
@@ -86,34 +107,94 @@ jobs:
           if ($expected -ne $actual) { throw "VLC SHA256 校验失败: $actual != $expected" }
           Write-Host "VLC 3.0.24 SHA256 校验通过: $actual"
 
-      - name: 编译 Inno Setup 7 安装包（深色 / 简体中文 / perMachine）
+      - name: 计算版本号（v<基础版本>-autoBuildNN，每次发布自动 +1）
         shell: pwsh
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ver = "1.0.0"
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $ver = $env:GITHUB_REF.Substring(10)
-          } elseif ($env:INPUT_VERSION) {
-            $ver = $env:INPUT_VERSION
+          # 基础版本：tag 用 tag 名（refs/tags/v1.0 → 1.0）；手动触发用 inputs.version；普通 push 默认 1.0.0
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $ver = ($env:GITHUB_REF -replace '^refs/tags/', '') -replace '^[vV]', ''
+          } elseif ($env:DISPATCH_VERSION) {
+            $ver = $env:DISPATCH_VERSION
+          } else {
+            $ver = "1.0.0"
           }
-          & $env:ISCC_PATH "/DMyAppVersion=$ver" "installer.iss"
+          # 去掉 tag 上可能已经带过的 -autoBuildNN，避免后缀叠加
+          $ver = $ver -replace '-autoBuild\d+$', ''
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+
+          # build 号：取已有 Release 中最大的 autoBuildNN 再 +1（首个版本即 autoBuild01）
+          $max = 0
+          try {
+            $headers = @{
+              Authorization = "Bearer $env:GH_TOKEN"
+              Accept        = "application/vnd.github+json"
+              "User-Agent"  = "github-actions"
+            }
+            $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases?per_page=100" -Headers $headers
+            foreach ($r in $rels) {
+              if ($r.tag_name -match '-autoBuild(\d+)$') {
+                $n = [int]$Matches[1]
+                if ($n -gt $max) { $max = $n }
+              }
+            }
+          } catch {
+            Write-Host "查询已有 Release 失败，build 号从 1 开始：$($_.Exception.Message)"
+          }
+          $build = $max + 1
+          $suffix = "-autoBuild{0:D2}" -f $build
+
+          Add-Content $env:GITHUB_ENV "APP_VERSION=$ver"
+          Add-Content $env:GITHUB_ENV "APP_BUILD=$suffix"
+          Add-Content $env:GITHUB_ENV "RELEASE_TAG=v$ver$suffix"
+          Write-Host "基础版本: $ver"
+          Write-Host "构建后缀: $suffix"
+          Write-Host "Release 标签: v$ver$suffix"
+
+      - name: 编译 Inno Setup 7 安装包（深色 / 简体中文 / perMachine）
+        shell: pwsh
+        run: |
+          & $env:ISCC_PATH "/DMyAppVersion=$env:APP_VERSION" "/DMyAppBuild=$env:APP_BUILD" "installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败，退出码 $LASTEXITCODE" }
           Get-ChildItem installer_output
+
+      - name: 打包绿色版 ZIP（免安装）
+        shell: pwsh
+        run: |
+          $stage = "build/portable"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item build/MonsterSirenDownloader.exe, build/CrashRpt.exe -Destination $stage -Force
+          if (Test-Path build/7za.exe) { Copy-Item build/7za.exe -Destination $stage -Force }
+          $zip = "installer_output/MonsterSirenDownloader-Portable-$env:APP_VERSION$env:APP_BUILD.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+          Get-ChildItem $zip | Select-Object Name, Length
 
       - name: 上传安装包与绿色版 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MonsterSirenDownloader-Windows-x64
+          overwrite: true
           path: |
             installer_output/*.exe
+            installer_output/*.zip
             build/MonsterSirenDownloader.exe
             build/CrashRpt.exe
+            build/7za.exe
           if-no-files-found: error
 
-      - name: 打 Tag 时自动发布 Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: 打 Tag / 手动触发时自动发布 Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             installer_output/*.exe
+            installer_output/*.zip

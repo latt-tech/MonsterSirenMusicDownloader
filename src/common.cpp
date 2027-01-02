@@ -2,8 +2,13 @@
 
 #include <winhttp.h>
 #include <shlobj.h>
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
+#include <mutex>
+#include <thread>
 
 namespace common {
 
@@ -163,6 +168,35 @@ std::wstring JoinPath(const std::wstring& a, const std::wstring& b) {
     if (a.empty()) return b;
     if (a.back() == L'\\' || a.back() == L'/') return a + b;
     return a + L"\\" + b;
+}
+
+// 按 CPU 核心数自动推算下载线程数：核心数的一半，最少 2
+int RecommendedThreadCount() {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int cores = static_cast<int>(si.dwNumberOfProcessors);
+    if (cores < 1) cores = 2;
+    int threads = cores / 2;
+    if (threads < 2) threads = 2;
+    return threads;
+}
+
+// 读取安装程序写入注册表的下载目录（HKLM 优先，其次 HKCU）
+std::wstring GetConfiguredDownloadDir() {
+    HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+    for (HKEY root : roots) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, L"SOFTWARE\\MonsterSirenDownloader", 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS &&
+            RegOpenKeyExW(root, L"SOFTWARE\\MonsterSirenDownloader", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+            continue;
+        }
+        wchar_t buf[32768] = {};
+        DWORD size = sizeof(buf), type = 0;
+        LONG rc = RegQueryValueExW(key, L"DownloadDir", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size);
+        RegCloseKey(key);
+        if (rc == ERROR_SUCCESS && type == REG_SZ && buf[0] != L'\0') return buf;
+    }
+    return {};
 }
 
 std::string UrlEncodeUtf8(const std::string& s) {
@@ -377,29 +411,111 @@ HttpResult HttpGet(const std::wstring& url, int timeoutMs) {
     return r;
 }
 
-bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
-                      std::function<void(uint64_t, uint64_t)> progress,
-                      std::string& error, int timeoutMs) {
+// ---- 断点续传 / 多线程分片下载 ----
+
+static uint64_t FileSizeOf(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+}
+
+static bool ParseContentRangeTotal(HINTERNET req, uint64_t& total) {
+    wchar_t buf[160] = {};
+    DWORD size = sizeof(buf);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"Content-Range", buf, &size, WINHTTP_NO_HEADER_INDEX)) return false;
+    std::wstring s(buf);
+    size_t slash = s.find(L'/');
+    if (slash == std::wstring::npos) return false;
+    uint64_t v = _wcstoui64(s.c_str() + slash + 1, nullptr, 10);
+    if (v == 0) return false;
+    total = v;
+    return true;
+}
+
+struct RemoteInfo {
+    bool ok = false;
+    bool ranges = false;   // 服务器是否支持 Range 分段
+    uint64_t total = 0;    // 文件总长度，0 表示未知
+    std::string error;
+};
+
+static RemoteInfo ProbeRemote(const std::wstring& url, int timeoutMs) {
+    RemoteInfo info;
+    WinHttpHandles h;
+    std::wstring headers;
+    if (!OpenUrl(url, L"GET", h, headers, info.error)) return info;
+    WinHttpSetTimeouts(h.session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    headers += L"Range: bytes=0-0\r\n";
+    if (!WinHttpSendRequest(h.request, headers.c_str(), static_cast<DWORD>(-1), nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(h.request, nullptr)) {
+        info.error = "探测远端文件失败: " + std::to_string(GetLastError());
+        return info;
+    }
+    DWORD status = 0, size = sizeof(status);
+    WinHttpQueryHeaders(h.request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+    if (status == 206) {
+        info.ranges = true;
+        ParseContentRangeTotal(h.request, info.total);
+    } else if (status >= 200 && status < 300) {
+        info.ranges = false;
+        wchar_t lenBuf[64] = {};
+        DWORD lenSize = sizeof(lenBuf);
+        if (WinHttpQueryHeaders(h.request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lenSize, WINHTTP_NO_HEADER_INDEX))
+            info.total = _wcstoui64(lenBuf, nullptr, 10);
+    } else {
+        info.error = "HTTP 状态码: " + std::to_string(status);
+        return info;
+    }
+    info.ok = true;
+    return info;
+}
+
+// 将一段数据写入文件（append=true 追加，否则覆盖）；done 为跨线程共享的已完成字节数
+static bool StreamToFile(const std::wstring& url, bool sendRange, uint64_t start, uint64_t end,
+                         const std::wstring& path, bool append, std::atomic<uint64_t>& done, uint64_t total,
+                         const std::function<void(uint64_t, uint64_t)>& progress,
+                         std::string& error, int timeoutMs, bool& rangeUnsupported) {
     WinHttpHandles h;
     std::wstring headers;
     if (!OpenUrl(url, L"GET", h, headers, error)) return false;
     WinHttpSetTimeouts(h.session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-    if (!WinHttpSendRequest(h.request, headers.c_str(), static_cast<DWORD>(-1), nullptr, 0, 0, 0) || !WinHttpReceiveResponse(h.request, nullptr)) {
+    if (sendRange) {
+        wchar_t rb[96];
+        if (end == UINT64_MAX) swprintf(rb, ARRAYSIZE(rb), L"bytes=%llu-", static_cast<unsigned long long>(start));
+        else swprintf(rb, ARRAYSIZE(rb), L"bytes=%llu-%llu", static_cast<unsigned long long>(start), static_cast<unsigned long long>(end));
+        headers += L"Range: ";
+        headers += rb;
+        headers += L"\r\n";
+    }
+    if (!WinHttpSendRequest(h.request, headers.c_str(), static_cast<DWORD>(-1), nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(h.request, nullptr)) {
         error = "下载请求失败: " + std::to_string(GetLastError());
         return false;
     }
     DWORD status = 0, size = sizeof(status);
     WinHttpQueryHeaders(h.request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-    if (status < 200 || status >= 300) { error = "下载 HTTP 状态码: " + std::to_string(status); return false; }
-    uint64_t total = 0;
-    wchar_t lenBuf[32] = {};
-    DWORD lenSize = sizeof(lenBuf);
-    if (WinHttpQueryHeaders(h.request, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lenSize, WINHTTP_NO_HEADER_INDEX)) {
-        total = _wcstoui64(lenBuf, nullptr, 10);
+    if (sendRange && status != 206) {
+        if (status >= 200 && status < 300) {
+            rangeUnsupported = true;
+            error = "服务器不支持分段下载";
+            return false;
+        }
     }
-    HANDLE f = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) { error = "无法创建文件: " + WideToUtf8(destPath); return false; }
-    uint64_t done = 0;
+    if (status < 200 || status >= 300) {
+        error = "下载 HTTP 状态码: " + std::to_string(status);
+        return false;
+    }
+
+    HANDLE f = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, 0, nullptr,
+                           append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        error = "无法创建文件: " + WideToUtf8(path);
+        return false;
+    }
+    if (append) SetFilePointer(f, 0, nullptr, FILE_END);
+
+    const uint64_t expect = (end == UINT64_MAX) ? 0 : (end - start + 1);
+    uint64_t got = 0;
     bool ok = true;
     std::vector<char> buf(64 * 1024);
     for (;;) {
@@ -409,16 +525,172 @@ bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
         DWORD chunk = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
         DWORD read = 0;
         if (!WinHttpReadData(h.request, buf.data(), chunk, &read)) { error = "读取下载数据失败"; ok = false; break; }
-        if (read > 0) {
-            DWORD written = 0;
-            if (!WriteFile(f, buf.data(), read, &written, nullptr) || written != read) { error = "写入文件失败"; ok = false; break; }
-            done += written;
-            if (progress) progress(done, total);
-        }
+        if (read == 0) continue;
+        DWORD written = 0;
+        if (!WriteFile(f, buf.data(), read, &written, nullptr) || written != read) { error = "写入文件失败"; ok = false; break; }
+        got += written;
+        uint64_t now = done.fetch_add(written) + written;
+        if (progress) progress(now, total);
+        if (expect && got >= expect) break;
     }
     CloseHandle(f);
-    if (!ok) { DeleteFileW(destPath.c_str()); return false; }
+    if (!ok) return false;
+    if (expect && got < expect) { error = "分片下载不完整"; return false; }
     return true;
+}
+
+static bool DownloadSingleStream(const std::wstring& url, const std::wstring& destPath, const RemoteInfo& info,
+                                 const std::function<void(uint64_t, uint64_t)>& progress,
+                                 std::string& error, int timeoutMs, bool resume) {
+    std::wstring partPath = destPath + L".part";
+    uint64_t total = info.total;
+    uint64_t existing = resume ? FileSizeOf(partPath) : 0;
+    if (existing > 0 && total > 0 && existing >= total) {
+        DeleteFileW(partPath.c_str());
+        existing = 0;
+    }
+    bool useResume = resume && existing > 0 && info.ranges;
+    std::atomic<uint64_t> done{useResume ? existing : 0};
+    bool rangeUnsupported = false;
+    bool ok = StreamToFile(url, useResume, useResume ? existing : 0, UINT64_MAX, partPath, useResume,
+                           done, total, progress, error, timeoutMs, rangeUnsupported);
+    if (!ok && rangeUnsupported) {
+        DeleteFileW(partPath.c_str());
+        done.store(0);
+        ok = StreamToFile(url, false, 0, UINT64_MAX, partPath, false, done, total, progress, error, timeoutMs, rangeUnsupported);
+    }
+    if (!ok) return false;
+    if (total > 0 && done.load() < total) { error = "下载不完整"; return false; }
+    DeleteFileW(destPath.c_str());
+    if (!MoveFileExW(partPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        error = "重命名下载文件失败";
+        return false;
+    }
+    return true;
+}
+
+static bool DownloadMultiSegment(const std::wstring& url, const std::wstring& destPath, const RemoteInfo& info,
+                                 int threads, const std::function<void(uint64_t, uint64_t)>& progress,
+                                 std::string& error, int timeoutMs, bool resume, bool& rangeUnsupported) {
+    const uint64_t total = info.total;
+    size_t n = static_cast<size_t>(std::max(1, threads));
+    uint64_t per = (total + n - 1) / n;
+
+    struct Seg { uint64_t start; uint64_t end; uint64_t expected; std::wstring path; };
+    std::vector<Seg> segs;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t s = i * per;
+        if (s >= total) break;
+        uint64_t e = std::min<uint64_t>(total, s + per) - 1;
+        Seg seg{s, e, e - s + 1, {}};
+        wchar_t suffix[32];
+        swprintf(suffix, ARRAYSIZE(suffix), L".part%zu", i);
+        seg.path = destPath + suffix;
+        segs.push_back(std::move(seg));
+    }
+    if (segs.empty()) { error = "分片参数无效"; return false; }
+
+    // 统计可复用的断点字节数
+    std::atomic<uint64_t> done{0};
+    std::vector<uint64_t> have(segs.size(), 0);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        uint64_t h = resume ? FileSizeOf(segs[i].path) : 0;
+        if (h > segs[i].expected) { DeleteFileW(segs[i].path.c_str()); h = 0; }
+        have[i] = h;
+        done.fetch_add(h);
+    }
+
+    std::atomic<bool> failed{false};
+    std::mutex errMtx;
+    std::string firstError;
+    std::atomic<bool> unsupported{false};
+
+    std::vector<std::thread> pool;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        pool.emplace_back([&, i] {
+            if (failed.load()) return;
+            const Seg& seg = segs[i];
+            if (have[i] == seg.expected) return;  // 该分片已完整
+            bool localUnsupported = false;
+            std::string localError;
+            bool ok = StreamToFile(url, true, seg.start + have[i], seg.end, seg.path, have[i] > 0,
+                                   done, total, progress, localError, timeoutMs, localUnsupported);
+            if (!ok) {
+                if (localUnsupported) unsupported.store(true);
+                std::lock_guard<std::mutex> lock(errMtx);
+                if (firstError.empty()) firstError = localError;
+                failed.store(true);
+            }
+        });
+    }
+    for (auto& t : pool) t.join();
+
+    if (unsupported.load()) {
+        for (const auto& seg : segs) DeleteFileW(seg.path.c_str());
+        rangeUnsupported = true;
+        error = "服务器不支持分段下载";
+        return false;
+    }
+    if (failed.load()) {
+        error = firstError.empty() ? "分片下载失败" : firstError;
+        return false;
+    }
+
+    HANDLE out = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) { error = "无法创建目标文件: " + WideToUtf8(destPath); return false; }
+    bool ok = true;
+    std::vector<char> buf(1024 * 1024);
+    for (const auto& seg : segs) {
+        HANDLE in = CreateFileW(seg.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (in == INVALID_HANDLE_VALUE) { error = "缺少分片文件"; ok = false; break; }
+        for (;;) {
+            DWORD read = 0;
+            if (!ReadFile(in, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr) || read == 0) break;
+            DWORD written = 0;
+            if (!WriteFile(out, buf.data(), read, &written, nullptr) || written != read) { error = "合并分片失败"; ok = false; break; }
+        }
+        CloseHandle(in);
+        if (!ok) break;
+    }
+    CloseHandle(out);
+    if (!ok) return false;
+    for (const auto& seg : segs) DeleteFileW(seg.path.c_str());
+    if (FileSizeOf(destPath) != total) { error = "合并后文件大小不符"; return false; }
+    return true;
+}
+
+bool HttpDownloadFileEx(const std::wstring& url, const std::wstring& destPath,
+                        const DownloadOptions& options,
+                        std::function<void(uint64_t, uint64_t)> progress,
+                        std::string& error, int timeoutMs) {
+    RemoteInfo info = ProbeRemote(url, timeoutMs);
+    if (!info.ok) { error = info.error; return false; }
+
+    uint64_t existingDest = FileSizeOf(destPath);
+    if (info.total > 0 && existingDest == info.total) {
+        if (progress) progress(info.total, info.total);
+        return true;
+    }
+
+    const uint64_t kMinSegment = 2ull * 1024 * 1024;
+    if (info.ranges && info.total >= kMinSegment && options.threads > 1) {
+        bool rangeUnsupported = false;
+        if (DownloadMultiSegment(url, destPath, info, options.threads, progress, error, timeoutMs,
+                                 options.resume, rangeUnsupported))
+            return true;
+        if (!rangeUnsupported) return false;
+        error.clear();
+    }
+    return DownloadSingleStream(url, destPath, info, progress, error, timeoutMs, options.resume);
+}
+
+bool HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
+                      std::function<void(uint64_t, uint64_t)> progress,
+                      std::string& error, int timeoutMs) {
+    DownloadOptions options;
+    options.threads = 1;
+    options.resume = true;
+    return HttpDownloadFileEx(url, destPath, options, progress, error, timeoutMs);
 }
 
 bool HttpPostJson(const std::wstring& url, const std::string& body, std::string& error,

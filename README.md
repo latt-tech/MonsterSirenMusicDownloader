@@ -33,21 +33,106 @@
   2. 其次复用 `%APPDATA%\monster-siren-downloader\preview\` 下的历史试听缓存；
   3. 只有两者都没有时才联网下载试听文件。
 - **正确写入媒体元数据**：下载 `.mp3` / `.flac` / `.wav` 时写入歌名、歌手、真实专辑名（通过 `albumCid` 映射补齐，不再是“未知专辑”）和专辑封面。
+- **多线程分片 + 断点续传下载**：下载线程数**按 CPU 逻辑核心数自动分配**（核心数的一半，最少 2 —— 16 核 → 8 线程，4 核 → 2 线程，1~2 核也是 2 线程），界面选项栏会直接显示当前自动分配的线程数。文件按线程数切成多段并行下载，每段各自保存为 `.partN` 分片文件；下载中断后再次下载会与已有分片对比，**只补未完成的部分**，全部完成后自动合并成最终文件。已下载过的歌曲会被直接跳过，不会重复下载。
+- **曲目区间筛选**：「曲目区间」输入框支持 `1`、`1,3,5`、`5-8`、`1,3,5-8` 这类写法（留空表示当前列表全部），对「下载当前列表全部」和专辑卡片的「下载专辑」都生效；若超出范围会提示格式错误，不会误下载。
+- **同步下载歌词**：勾选「同时下载歌词」后，下载歌曲会把对应 `.lrc` 歌词文件保存到音频文件旁边（同名不同后缀），离线可直接读取。
+- **自动打包 ZIP（内置 7za.exe）**：勾选「下载后自动打包 ZIP」后，批量下载完成会自动调用随程序分发的 `7za.exe`，以 **极限压缩（`-mx=9`）** 打包本次下载的音频与歌词，且 **7za 会按 CPU 核心数自动分配压缩线程（`-mmt=on`）**；整专下载时以专辑名命名（如 `Innocence.zip`），保存在下载目录下。
 - **崩溃报告器（CrashRpt）**：
   - 仅当主程序发生未处理异常崩溃时，才自动带专用参数拉起 `CrashRpt.exe`；
   - **手动双击 `CrashRpt.exe` 会直接静默退出，不弹任何窗口**；
   - 崩溃报告器界面也是深色中文风格，关闭窗口即取消，不会误触发上报。
 
+## 命令行用法
+
+除图形界面外，也可以直接用命令行批量下载（不带参数或参数无法识别时仍会打开图形界面）：
+
+```bat
+MonsterSirenDownloader.exe --list
+MonsterSirenDownloader.exe --download 232224 953947 --threads 8 --zip
+MonsterSirenDownloader.exe --album "Innocence" --tracks 1,2 --threads 4 --zip
+MonsterSirenDownloader.exe --download-all --tracks 1-50 --threads 8
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--list` | 列出全部歌曲（序号、歌名、歌手、CID） |
+| `--download <CID...>` | 按歌曲 CID 下载 |
+| `--album <专辑名或CID>` | 下载整张专辑（专辑名支持模糊匹配） |
+| `--download-all` | 下载全部歌曲 |
+| `--tracks <区间>` | 只下载指定曲目区间，如 `1,3,5-8` |
+| `--threads <N>` | 每首歌的分片下载线程数（默认按 CPU 核心数自动：核心数一半，最少 2；可手动覆盖） |
+| `--zip` | 下载完成后用内置 `7za.exe` 自动打包 ZIP |
+
+## 为什么选择本项目
+
+横向对比了 GitHub 上另外三个塞壬唱片下载工具（信息根据其 README 与仓库公开元数据整理）：
+
+- [Sylvan-Cheng/MSR-Downloader](https://github.com/Sylvan-Cheng/MSR-Downloader)（下称 **MSR-Downloader**）
+- [xiongnemo/monster-siren-downloader](https://github.com/xiongnemo/monster-siren-downloader)（下称 **xiongnemo 脚本版**）
+- [Meph1sto666/MSRD](https://github.com/Meph1sto666/MSRD)（下称 **MSRD**）
+
+| 功能 | **本项目** | **MSR-Downloader** | **xiongnemo 脚本版** | **MSRD** |
+|---|:---:|:---:|:---:|:---:|
+| 图形窗口界面（GUI） | ✅ | ❌ | ❌ | ❌ |
+| 终端交互界面（TUI） | ❌ | ✅ | ❌ | ❌ |
+| 纯命令行参数调用 | ❌ | ✅ | ✅ | ✅ |
+| 封面卡片网格浏览 | ✅ | ❌ | ❌ | ❌ |
+| 独立「专辑」标签页（全专辑封面） | ✅ | ❌ | ❌ | ❌ |
+| 按歌名 / 歌手 / 专辑名搜索 | ✅ | ➖ 仅搜专辑名 | ➖ 仅匹配专辑名或 cid | ❌ |
+| 内置在线试听 | ✅ | ❌ | ❌ | ❌ |
+| 试听缓存复用（不重复下载） | ✅ | ❌ | ❌ | ❌ |
+| 停止试听 / 退出时不删除音频 | ✅ | ➖ 无试听功能 | ➖ 无试听功能 | ✅ 缓存清理保留成品 |
+| 下载 / 加载时界面不阻塞 | ✅ | ✅ | ➖ 输出到终端 | ➖ 输出到终端 |
+| 单曲下载 | ✅ | ✅ | ✅ | ✅ |
+| 整专 / 全量批量下载 | ✅ | ✅ | ✅ | ✅ |
+| 断点续传（`.part`） | ✅ | ✅ | ❌ | ❌ |
+| 指定曲目区间（如 `1,3,5-8`） | ✅ | ✅ | ❌ | ❌ |
+| 配置文件（如 `msr.toml`） | ❌ | ✅ | ❌ | ❌ |
+| 自定义目录 / 文件名模板 | ❌ | ✅ | ➖ 固定模板 | ❌ |
+| 按专辑自动分文件夹整理 | ❌ | ➖ 可配模板 | ✅ | ➖ |
+| 保存歌词文件 | ✅ | ✅ | ❌ | ❌ |
+| 内置 7za 自动打包 ZIP | ✅ | ❌ | ❌ | ❌ |
+| 写入音频标签（歌手 / 专辑等） | ✅ | ✅ | ✅ | ➖ 未提及 |
+| 嵌入专辑封面到音频文件 | ✅ | ✅ | ✅ | ➖ 未提及 |
+| 正确显示真实专辑名 | ✅ | ✅ | ✅ | ➖ 未提及 |
+| WAV → FLAC 自动转码 | ❌ | ✅ 内置实现 | ✅ 需 ffmpeg | ❌ 可转 mp3 / m4a |
+| 无需安装 ffmpeg | ✅ | ✅ | ❌ | ❌ |
+| 无需安装 Python | ✅ | ✅ | ❌ | ❌ |
+| 一键安装包（.exe 安装向导） | ✅ Inno Setup 7 | ❌ 仅压缩包 | ❌ | ❌ |
+| 自动处理试听所需的 VLC | ✅ 可捆绑安装 | ➖ | ➖ | ➖ |
+| CI 自动构建产物 | ✅ 含安装包 | ✅ 各平台压缩包 | ❌ | ❌ |
+| 崩溃自动捕获与上报 | ✅ | ❌ | ❌ | ❌ |
+
+图例：✅ 支持　❌ 不支持　➖ 不适用 / 情况特殊（见下方说明）
+
+### 无法用勾叉表达的差异
+
+| 项目 | 技术栈 | 界面形态 | 分发方式 | 许可证 |
+|---|---|---|---|---|
+| **本项目** | C++17 + 原生 Win32，clang++ 静态编译 | 窗口 GUI：封面卡片 + 歌曲/专辑双标签页 | Inno Setup 7 安装包（中文、深色、perMachine）+ 绿色版 exe，Release 自动发布 | 见仓库 |
+| **MSR-Downloader** | Rust 为主（少量 Svelte/TS） | 终端 TUI + 完整 CLI | GitHub Release 各平台预编译压缩包，或 `cargo install` | MIT |
+| **xiongnemo 脚本版** | Python（`requests` / `mutagen` / `pydub`） | 命令行脚本（`all` / `metadata` / `album`） | 直接运行 `script.py` | 未标注 |
+| **MSRD** | Python（含 `setup.bat` / `msrd.bat`） | 命令行控制台（`download` / `convert` / `cache`） | 源码 zip + `setup.bat` 建环境 | 未标注 |
+
+- **断点续传**：本项目与 MSR-Downloader 都支持。本项目把文件切成若干 `.part` 分片（多线程时每个分片独立保存），中断后再次下载会从已下载的字节处继续；MSR-Downloader 为单文件 `.part` 续传。
+- **WAV 转码**：MSR-Downloader 为 Rust 内置实现（不依赖外部工具）；xiongnemo 与 MSRD 都依赖系统 PATH 里的 `ffmpeg`；本项目保留官方原始格式（`.wav`/`.flac`/`.mp3`）并直接写入 WAV 的 RIFF id3 标签，不做转码。
+- **专辑名问题**：本项目的歌曲接口不返回专辑名，曾导致老版本 Python 方案显示“未知专辑”（其 `/api/album/{cid}` 路径实测 404）；本项目改为用 `/api/albums` 建立 `albumCid → 专辑名` 映射补齐，界面与音频标签都能显示真实专辑名。
+- **最近提交时间**（截至 2027-01 查询）：MSR-Downloader 约 2026-06，xiongnemo 约 2026-03，MSRD 约 2026-03；本项目持续更新中。
+
 ## 下载与安装
 
 推荐前往仓库的 **Releases** 页面下载安装包：
 
+> 版本号格式为 `v<基础版本>-autoBuildNN`（例如 `v1.0-autoBuild01`）：基础版本取自 tag 或手动触发时填写的版本，**构建号每次发布自动 +1**，因此同一个基础版本下的每次 CI 发布都有独立的 Release 与安装包文件名。
+
 - `MonsterSirenDownloader-Setup-<版本号>.exe`：
   - 基于 **Inno Setup 7** 制作，**简体中文界面 + 强制深色模式**。
+  - **极限压缩**：`lzma2/ultra64` + 固实压缩（`SolidCompression`）+ LZMA fast bytes 上限 273，在保持功能不变的前提下把安装包体积压到最小（体积主体是已压缩的 VLC 安装包，无法再显著减小）。
   - **按计算机安装（perMachine）**：默认安装到 `C:\Program Files\MonsterSirenDownloader`，安装时需要管理员权限，快捷方式对全机用户可见。
   - **内置官方原版 VLC 3.0.24 安装包**：默认勾选「同时安装 VLC 播放组件」（用于试听播放）。安装器会先检测系统是否已安装 VLC（检查注册表 `SOFTWARE\VideoLAN\VLC`），**如果已经装过 VLC 会自动跳过，不会覆盖你现有的 VLC**；未安装时会在安装阶段静默运行官方安装器并等待完成。
+  - **可自定义下载目录**：向导中有独立的「选择下载目录」页（默认 `C:\Users\Public\Music\塞壬唱片`，可改成任意可写目录，例如 `D:\Music\塞壬唱片`）。因为安装目录在 `Program Files` 下没有写入权限，把歌曲下载到那里会失败，所以下载目录与安装目录分开指定；选择结果写入注册表 `HKLM\SOFTWARE\MonsterSirenDownloader`，程序启动时自动读取。
 
-也可以选择 Release 附件里的绿色版 `MonsterSirenDownloader.exe` 与 `CrashRpt.exe`（请把这两个文件放在**同一个目录**下运行，否则主程序崩溃时找不到崩溃报告器；使用绿色版试听前请自行安装 VLC）。
+也可以选择 Release 附件里的绿色版 `MonsterSirenDownloader-Portable-<版本号>.zip`（内含 `MonsterSirenDownloader.exe`、`CrashRpt.exe` 与 `7za.exe`，请让这三个文件保持**同一目录**，否则主程序崩溃时找不到崩溃报告器、也无法自动打包 ZIP；使用绿色版试听前请自行安装 VLC）。绿色版没有安装程序写入的下载目录配置，会自动使用程序所在工作目录下的 `downloads\`。
 
 ## 本地缓存与文件位置
 
@@ -57,9 +142,10 @@
 | 试听音频缓存（复用，不删除） | `%APPDATA%\monster-siren-downloader\preview\`    |
 | 歌曲列表缓存                 | `%APPDATA%\monster-siren-downloader\songs.json`  |
 | 专辑列表缓存                 | `%APPDATA%\monster-siren-downloader\albums.json` |
-| 正式下载的歌曲               | 程序运行当前工作目录下的 `downloads\` 文件夹     |
+| 正式下载的歌曲 / 歌词 / ZIP | **安装时自定义的下载目录**（默认 `C:\Users\Public\Music\塞壬唱片`）；绿色版未配置时用程序当前工作目录下的 `downloads\` |
 
-> 提示：如果安装到 `C:\Program Files\...` 后以普通权限运行，而安装目录下的 `downloads\` 因权限不足无法写入，可以右键“以管理员身份运行”，或在有写权限的目录下使用绿色版。
+> **下载目录说明**：安装到 `C:\Program Files\...` 时程序目录没有写入权限，所以安装向导新增了「选择下载目录」页，可自由指定（建议放在非系统盘）。选择结果会写入注册表 `HKLM\SOFTWARE\MonsterSirenDownloader`（`DownloadDir`），程序启动时自动读取并使用该目录；卸载时该键会被清理。
+> 绿色版（未安装）没有这个注册表项，则回退为程序工作目录下的 `downloads\`。
 
 ## 本地编译
 
@@ -81,6 +167,11 @@ build.bat
 
 - `build\MonsterSirenDownloader.exe`
 - `build\CrashRpt.exe`
+- `build\7za.exe`（若 `vendor\7za.exe` 存在，编译脚本会自动复制；用于自动打包 ZIP）
+
+> 需要自动打包功能时，从官方 7-Zip Extra 包中取出 `7za.exe` 放到 `vendor\`（同样被 gitignore 忽略）：
+> `https://github.com/ip7z/7zip/releases/download/26.07/7z2607-extra.7z`
+> 没有它程序仍可正常下载，只是「下载后自动打包 ZIP」不可用。
 
 ### 编译带 VLC 的安装包
 
@@ -117,6 +208,7 @@ build.bat
 ├── build.bat                    # 本地 clang++ 静态编译脚本（输出到 build/）
 ├── installer.iss                # Inno Setup 7 安装脚本（深色、简体中文、perMachine）
 ├── .gitignore                   # 忽略音频、exe、编译中间文件与 vendor 安装包
+├── vendor/                      # 本地放置 7za.exe / VLC 安装包（不入库，由 CI 下载）
 ├── Hypergryph-API.md            # 塞壬唱片公开 API 接口整理文档
 └── docs/images/                 # README 展示截图
 ```

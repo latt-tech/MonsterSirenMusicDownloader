@@ -36,10 +36,16 @@ enum ControlId {
     IdSearchEdit = 101, IdSearchBtn, IdResetBtn, IdSearchLabel,
     IdDownloadAll = 110, IdStopPreview, IdTrackBar, IdTimeLabel,
     IdProgressBar = 120, IdStatusBar = 140,
-    IdTabControl = 160, IdAlbumCountLabel = 161
+    IdTabControl = 160, IdAlbumCountLabel = 161,
+    IdRangeLabel = 170, IdRangeEdit = 171, IdThreadLabel = 172, IdThreadInfo = 173,
+    IdLyricCheck = 174, IdZipCheck = 175
 };
 
-struct BatchResult { int success; int total; };
+struct BatchResult {
+    int success;
+    int total;
+    std::wstring note;
+};
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -47,6 +53,7 @@ struct AppState {
     HWND searchEdit = nullptr, grid = nullptr;
     HWND albumGrid = nullptr, albumCountLabel = nullptr;
     HWND trackBar = nullptr, timeLabel = nullptr, statusBar = nullptr, progressBar = nullptr;
+    HWND rangeEdit = nullptr, lyricCheck = nullptr, zipCheck = nullptr;
     HFONT font = nullptr;
 
     dl::Downloader downloader;
@@ -428,17 +435,113 @@ static void StartSingleDownload(const dl::Song& songIn) {
     }).detach();
 }
 
+static std::wstring GetControlText(HWND h) {
+    if (!h) return {};
+    int len = GetWindowTextLengthW(h);
+    std::wstring s(static_cast<size_t>(len) + 1, L'\0');
+    int copied = GetWindowTextW(h, s.data(), len + 1);
+    s.resize(copied > 0 ? copied : 0);
+    return s;
+}
+
+// 解析曲目区间，如 "1,3,5-8"（从 1 开始计）；留空表示全部
+static std::vector<size_t> ParseTrackRange(const std::wstring& spec, size_t total, bool& ok) {
+    ok = true;
+    std::vector<size_t> out;
+    std::wstring trimmed;
+    for (wchar_t c : spec) if (!iswspace(static_cast<wint_t>(c))) trimmed += c;
+    if (trimmed.empty()) {
+        for (size_t i = 0; i < total; ++i) out.push_back(i);
+        return out;
+    }
+    auto toNum = [](const std::wstring& s, long long& v) {
+        if (s.empty()) return false;
+        wchar_t* end = nullptr;
+        v = wcstoll(s.c_str(), &end, 10);
+        return end && *end == L'\0';
+    };
+    std::set<size_t> picked;
+    size_t pos = 0;
+    while (pos <= trimmed.size()) {
+        size_t comma = trimmed.find(L',', pos);
+        std::wstring token = trimmed.substr(pos, comma == std::wstring::npos ? std::wstring::npos : comma - pos);
+        if (!token.empty()) {
+            size_t dash = token.find(L'-');
+            if (dash == std::wstring::npos) {
+                long long v = 0;
+                if (!toNum(token, v) || v < 1 || static_cast<size_t>(v) > total) { ok = false; return {}; }
+                picked.insert(static_cast<size_t>(v - 1));
+            } else {
+                long long a = 0, b = 0;
+                if (!toNum(token.substr(0, dash), a) || !toNum(token.substr(dash + 1), b) || a < 1 || b < a || static_cast<size_t>(b) > total) {
+                    ok = false;
+                    return {};
+                }
+                for (long long v = a; v <= b; ++v) picked.insert(static_cast<size_t>(v - 1));
+            }
+        }
+        if (comma == std::wstring::npos) break;
+        pos = comma + 1;
+    }
+    out.assign(picked.begin(), picked.end());
+    if (out.empty()) ok = false;
+    return out;
+}
+
+static void ApplyUiDownloadSettings() {
+    dl::DownloadSettings s;
+    s.threads = common::RecommendedThreadCount();
+    s.resume = true;
+    s.downloadLyrics = !g_app.lyricCheck || SendMessageW(g_app.lyricCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_app.downloader.SetDownloadSettings(s);
+    HWND info = g_app.hwnd ? GetDlgItem(g_app.hwnd, IdThreadInfo) : nullptr;
+    if (info) {
+        SetWindowTextW(info, (L"线程 " + std::to_wstring(s.threads) + L"（按 CPU 核心数自动）").c_str());
+    }
+}
+
+static std::wstring DeriveZipName(const std::vector<dl::Song>& items) {
+    if (!items.empty() && !items.front().albumCid.empty()) {
+        const std::string& albumCid = items.front().albumCid;
+        bool same = true;
+        for (const auto& s : items) {
+            if (s.albumCid != albumCid) { same = false; break; }
+        }
+        if (same) {
+            auto name = WithAlbumName(items.front()).albumName;
+            if (!name.empty()) return common::Utf8ToWide(name);
+            auto it = g_app.albumNames.find(albumCid);
+            if (it != g_app.albumNames.end()) return it->second;
+        }
+    }
+    return L"塞壬唱片-批量下载-" + std::to_wstring(items.size()) + L"首";
+}
+
 static void StartBatchDownload(const std::vector<dl::Song>& itemsIn) {
     if (g_app.batchRunning) { SetStatus(L"批量下载正在进行中..."); return; }
     if (itemsIn.empty()) { SetStatus(L"没有可下载的歌曲"); return; }
+
+    bool rangeOk = true;
+    std::vector<size_t> indices = ParseTrackRange(GetControlText(g_app.rangeEdit), itemsIn.size(), rangeOk);
+    if (!rangeOk) {
+        SetStatus(L"曲目区间格式不正确，示例：1,3,5-8（留空表示全部 " + std::to_wstring(itemsIn.size()) + L" 首）");
+        return;
+    }
+
     std::vector<dl::Song> items;
-    items.reserve(itemsIn.size());
-    for (const auto& s : itemsIn) items.push_back(WithAlbumName(s));
+    items.reserve(indices.size());
+    for (size_t i : indices) items.push_back(WithAlbumName(itemsIn[i]));
+
+    ApplyUiDownloadSettings();
+    const dl::DownloadSettings settings = g_app.downloader.GetDownloadSettings();
+    const bool zipAfter = g_app.zipCheck && SendMessageW(g_app.zipCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const std::wstring zipName = DeriveZipName(items);
+
     g_app.batchRunning = true;
     SendMessageW(g_app.progressBar, PBM_SETPOS, 0, 0);
-    SetStatus(L"正在后台下载 " + std::to_wstring(items.size()) + L" 首歌曲...");
+    SetStatus(L"正在后台下载 " + std::to_wstring(items.size()) + L" 首歌曲（" + std::to_wstring(settings.threads) + L" 线程/首）...");
 
-    std::thread([items] {
+    std::thread([items, zipAfter, zipName] {
         struct Shared {
             std::atomic<size_t> next{0};
             std::atomic<int> completed{0}, success{0}, lastOverall{-1};
@@ -480,7 +583,35 @@ static void StartBatchDownload(const std::vector<dl::Song>& itemsIn) {
             });
         }
         for (auto& t : pool) t.join();
-        auto* res = new BatchResult{shared->success.load(), static_cast<int>(items.size())};
+
+        std::wstring note;
+        if (zipAfter) {
+            std::vector<std::wstring> files;
+            for (const auto& s : items) {
+                std::wstring audio = g_app.downloader.FindLocalDownload(s);
+                if (audio.empty()) continue;
+                files.push_back(audio);
+                size_t dot = audio.find_last_of(L'.');
+                if (dot != std::wstring::npos) {
+                    std::wstring lrc = audio.substr(0, dot) + L".lrc";
+                    if (GetFileAttributesW(lrc.c_str()) != INVALID_FILE_ATTRIBUTES) files.push_back(lrc);
+                }
+            }
+            if (!files.empty()) {
+                if (!g_app.closing.load()) {
+                    PostMessageW(g_app.hwnd, WM_APP_BATCH_PROGRESS, 0,
+                                 reinterpret_cast<LPARAM>(new std::wstring(L"正在打包为 ZIP: " + zipName + L".zip")));
+                }
+                std::string zipError;
+                std::wstring zipPath = common::JoinPath(g_app.downloader.OutputDir(), zipName + L".zip");
+                if (g_app.downloader.CreateArchive(zipPath, files, zipError)) note = L" · 已打包 " + zipName + L".zip";
+                else note = L" · 打包失败: " + common::Utf8ToWide(zipError);
+            } else {
+                note = L" · 没有可打包的文件";
+            }
+        }
+
+        auto* res = new BatchResult{shared->success.load(), static_cast<int>(items.size()), note};
         if (!g_app.closing.load()) PostMessageW(g_app.hwnd, WM_APP_BATCH_DONE, 0, reinterpret_cast<LPARAM>(res));
         else delete res;
     }).detach();
@@ -653,13 +784,21 @@ static void LayoutControls(int w, int h) {
     MoveWindow(GetDlgItem(g_app.hwnd, IdResetBtn), rc.right - 96, searchY, 86, 28, TRUE);
     MoveWindow(g_app.searchEdit, rc.left + 54, searchY + 2, rw - 244, 25, TRUE);
 
+    int optY = searchY + 36;
+    MoveWindow(GetDlgItem(g_app.hwnd, IdRangeLabel), rc.left + 10, optY + 4, 58, 22, TRUE);
+    MoveWindow(g_app.rangeEdit, rc.left + 70, optY + 1, 150, 25, TRUE);
+    MoveWindow(GetDlgItem(g_app.hwnd, IdThreadLabel), rc.left + 232, optY + 4, 34, 22, TRUE);
+    MoveWindow(GetDlgItem(g_app.hwnd, IdThreadInfo), rc.left + 268, optY + 4, 178, 22, TRUE);
+    MoveWindow(g_app.lyricCheck, rc.left + 452, optY + 3, 116, 22, TRUE);
+    MoveWindow(g_app.zipCheck, rc.left + 574, optY + 3, 160, 22, TRUE);
+
     MoveWindow(g_app.albumCountLabel, rc.left + 12, searchY + 6, rw - 24, 22, TRUE);
 
     int statusH = 22;
     int statusY = rc.bottom - statusH;
     int trackY = statusY - 32;
     int btnY = trackY - 34;
-    int gridY = searchY + 38;
+    int gridY = optY + 30;
     int gridH = std::max(80, btnY - 8 - gridY);
 
     MoveWindow(g_app.grid, rc.left + 8, gridY, rw - 16, gridH, TRUE);
@@ -694,6 +833,16 @@ static void CreateMainControls(HWND hwnd) {
     MakeControl(hwnd, L"BUTTON", L"搜索", BS_PUSHBUTTON, IdSearchBtn);
     MakeControl(hwnd, L"BUTTON", L"重置", BS_PUSHBUTTON, IdResetBtn);
 
+    MakeControl(hwnd, L"STATIC", L"曲目区间", 0, IdRangeLabel);
+    g_app.rangeEdit = MakeControl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, IdRangeEdit);
+    SendMessageW(g_app.rangeEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"如 1,3,5-8，留空=全部"));
+    MakeControl(hwnd, L"STATIC", L"线程", 0, IdThreadLabel);
+    MakeControl(hwnd, L"STATIC", L"", 0, IdThreadInfo);
+    g_app.lyricCheck = MakeControl(hwnd, L"BUTTON", L"同时下载歌词", BS_AUTOCHECKBOX | WS_TABSTOP, IdLyricCheck);
+    SendMessageW(g_app.lyricCheck, BM_SETCHECK, BST_CHECKED, 0);
+    g_app.zipCheck = MakeControl(hwnd, L"BUTTON", L"下载后自动打包 ZIP", BS_AUTOCHECKBOX | WS_TABSTOP, IdZipCheck);
+    SendMessageW(g_app.zipCheck, BM_SETCHECK, BST_CHECKED, 0);
+
     g_app.grid = CreateWindowExW(WS_EX_CLIENTEDGE, kGridClass, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL,
                                  0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(1), GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(g_app.grid, GWLP_USERDATA, 0);
@@ -715,6 +864,7 @@ static void CreateMainControls(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc);
     LayoutControls(rc.right, rc.bottom);
     UpdateTabVisibility();
+    ApplyUiDownloadSettings();
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -835,7 +985,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::unique_ptr<BatchResult> res(reinterpret_cast<BatchResult*>(lp));
             g_app.batchRunning = false;
             SendMessageW(g_app.progressBar, PBM_SETPOS, 100, 0);
-            SetStatus(L"下载完成 - 成功 " + std::to_wstring(res->success) + L" 首, 失败 " + std::to_wstring(res->total - res->success) + L" 首");
+            SetStatus(L"下载完成 - 成功 " + std::to_wstring(res->success) + L" 首, 失败 " +
+                      std::to_wstring(res->total - res->success) + L" 首" + res->note);
             return 0;
         }
         case WM_CLOSE:
@@ -908,7 +1059,8 @@ static int RunCli(const std::vector<std::wstring>& args) {
     }
     dl::Downloader d;
     std::string error;
-    if (args.size() > 1 && args[1] == L"--list") {
+    const std::wstring cmd = args.size() > 1 ? args[1] : L"";
+    if (cmd == L"--list") {
         auto songs = d.GetSongs(error);
         printf("找到 %zu 首歌曲:\n", songs.size());
         for (size_t i = 0; i < songs.size(); ++i) {
@@ -917,21 +1069,117 @@ static int RunCli(const std::vector<std::wstring>& args) {
         }
         return 0;
     }
-    std::vector<dl::Song> targets;
+    if (cmd != L"--download-all" && cmd != L"--download" && cmd != L"--album") return -1;
+
+    int threads = common::RecommendedThreadCount();
+    bool zipAfter = false;
+    std::wstring tracksSpec;
+    std::vector<std::wstring> positional;
+    for (size_t i = 2; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        if (a == L"--threads" && i + 1 < args.size()) threads = _wtoi(args[++i].c_str());
+        else if (a == L"--tracks" && i + 1 < args.size()) tracksSpec = args[++i];
+        else if (a == L"--zip") zipAfter = true;
+        else positional.push_back(a);
+    }
+    if (threads < 1) threads = 1;
+    if (threads > 16) threads = 16;
+
+    dl::DownloadSettings settings;
+    settings.threads = threads;
+    settings.resume = true;
+    settings.downloadLyrics = true;
+    d.SetDownloadSettings(settings);
+
     auto all = d.GetSongs(error);
-    if (args.size() > 1 && args[1] == L"--download-all") targets = all;
-    else if (args.size() > 1 && args[1] == L"--download") {
+    if (all.empty()) {
+        printf("获取歌曲列表失败: %s\n", error.c_str());
+        return 2;
+    }
+
+    std::vector<dl::Song> targets;
+    std::wstring archiveName;
+    if (cmd == L"--download-all") {
+        targets = all;
+    } else if (cmd == L"--download") {
         std::set<std::string> cids;
-        for (size_t i = 2; i < args.size(); ++i) cids.insert(common::WideToUtf8(args[i]));
+        for (const auto& p : positional) cids.insert(common::WideToUtf8(p));
         for (const auto& s : all) if (cids.count(s.cid)) targets.push_back(s);
-    } else return -1;
+    } else {
+        if (positional.empty()) {
+            printf("请提供专辑名或专辑 cid\n");
+            return 1;
+        }
+        std::vector<dl::AlbumInfo> albums;
+        d.GetAlbums(albums, error);
+        const std::string queryCid = common::WideToUtf8(positional[0]);
+        const std::wstring queryLower = LowerWide(positional[0]);
+        const dl::AlbumInfo* matched = nullptr;
+        for (const auto& a : albums) {
+            if (a.cid == queryCid) { matched = &a; break; }
+            if (LowerWide(common::Utf8ToWide(a.name)).find(queryLower) != std::wstring::npos) { matched = &a; break; }
+        }
+        if (!matched) {
+            printf("未找到匹配的专辑\n");
+            return 1;
+        }
+        archiveName = common::Utf8ToWide(matched->name);
+        for (const auto& s : all) {
+            if (s.albumCid != matched->cid) continue;
+            dl::Song c = s;
+            c.albumName = matched->name;
+            targets.push_back(std::move(c));
+        }
+    }
+
+    if (!tracksSpec.empty()) {
+        bool rangeOk = true;
+        auto idx = ParseTrackRange(tracksSpec, targets.size(), rangeOk);
+        if (!rangeOk) {
+            printf("曲目区间格式不正确，示例：1,3,5-8\n");
+            return 1;
+        }
+        std::vector<dl::Song> picked;
+        picked.reserve(idx.size());
+        for (size_t i : idx) picked.push_back(targets[i]);
+        targets.swap(picked);
+    }
+    if (targets.empty()) {
+        printf("没有匹配到歌曲\n");
+        return 1;
+    }
+
     int success = 0;
+    std::vector<std::wstring> files;
     for (const auto& s : targets) {
         std::string err;
-        if (d.DownloadSong(s, nullptr, err)) ++success;
-        printf("下载: %s (CID: %s)\n", common::WideToUtf8(common::Utf8ToWide(s.name)).c_str(), s.cid.c_str());
+        if (d.DownloadSong(s, nullptr, err)) {
+            ++success;
+            std::wstring audio = d.FindLocalDownload(s);
+            if (!audio.empty()) {
+                files.push_back(audio);
+                size_t dot = audio.find_last_of(L'.');
+                if (dot != std::wstring::npos) {
+                    std::wstring lrc = audio.substr(0, dot) + L".lrc";
+                    if (GetFileAttributesW(lrc.c_str()) != INVALID_FILE_ATTRIBUTES) files.push_back(lrc);
+                }
+            }
+        } else {
+            printf("失败: %s (%s)\n", s.name.c_str(), err.c_str());
+        }
+        printf("下载: %s (CID: %s)\n", s.name.c_str(), s.cid.c_str());
     }
     printf("下载完成: 成功 %d 首, 失败 %zu 首\n", success, targets.size() - success);
+
+    if (zipAfter && !files.empty()) {
+        std::wstring name = archiveName.empty()
+                                ? (L"塞壬唱片-批量下载-" + std::to_wstring(targets.size()) + L"首")
+                                : archiveName;
+        std::string zipError;
+        std::wstring zipPath = common::JoinPath(d.OutputDir(), name + L".zip");
+        if (d.CreateArchive(zipPath, files, zipError)) printf("已打包: %s\n", common::WideToUtf8(zipPath).c_str());
+        else printf("打包失败: %s\n", zipError.c_str());
+    }
     return success == static_cast<int>(targets.size()) ? 0 : 2;
 }
 

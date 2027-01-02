@@ -20,6 +20,15 @@ clang++ %COMMON_FLAGS% src\crash_main.cpp src\ui.cpp src\common.cpp src\crash.cp
 if errorlevel 1 goto :fail
 
 echo Build succeeded. Output: %cd%\build
+
+rem Bundle 7za.exe (used for auto ZIP packaging); it is gitignored and fetched into vendor\
+if exist vendor\7za.exe (
+  copy /y vendor\7za.exe build\7za.exe >nul
+  echo Bundled 7za.exe into build\
+) else (
+  echo [warn] vendor\7za.exe not found - auto ZIP packaging will be unavailable
+)
+
 exit /b 0
 
 :fail

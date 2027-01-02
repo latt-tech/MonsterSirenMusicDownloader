@@ -152,10 +152,14 @@ void VlcPlayer::CleanupFiles() { Stop(); }
 
 // ---- Downloader ----
 Downloader::Downloader() {
-    common::EnsureDir(L"downloads");
+    common::EnsureDir(OutputDir());
 }
 
-std::wstring Downloader::OutputDir() const { return L"downloads"; }
+std::wstring Downloader::OutputDir() const {
+    std::wstring configured = common::GetConfiguredDownloadDir();
+    if (!configured.empty()) return configured;
+    return L"downloads";
+}
 
 std::vector<Song> Downloader::GetSongs(std::string& error) {
     std::string raw;
@@ -188,6 +192,12 @@ std::vector<Song> Downloader::GetSongs(std::string& error) {
 }
 
 bool Downloader::GetSongDetail(const std::string& cid, std::string& sourceUrl, std::string& coverUrl, std::string& error) {
+    std::string lyricUrl;
+    return GetSongDetailEx(cid, sourceUrl, coverUrl, lyricUrl, error);
+}
+
+bool Downloader::GetSongDetailEx(const std::string& cid, std::string& sourceUrl, std::string& coverUrl,
+                                 std::string& lyricUrl, std::string& error) {
     std::wstring url = kBaseUrl + L"/song/" + common::Utf8ToWide(common::UrlEncodeUtf8(cid));
     auto res = common::HttpGet(url, 30000);
     if (!res.ok) { error = res.error; return false; }
@@ -201,6 +211,7 @@ bool Downloader::GetSongDetail(const std::string& cid, std::string& sourceUrl, s
     if (const auto* c = data->Find("coverUrl")) coverUrl = c->AsString();
     if (coverUrl.empty()) if (const auto* c = data->Find("albumCover")) coverUrl = c->AsString();
     if (coverUrl.empty()) if (const auto* c = data->Find("mvCoverUrl")) coverUrl = c->AsString();
+    if (const auto* l = data->Find("lyricUrl")) lyricUrl = l->AsString();
     if (sourceUrl.empty()) { error = "未找到无损音质链接"; return false; }
     return true;
 }
@@ -220,26 +231,60 @@ bool Downloader::DownloadSong(const Song& song, std::function<void(int)> progres
     isDownloading_ = true;
     struct Guard { std::atomic<bool>& flag; ~Guard() { flag = false; } } guard{isDownloading_};
 
-    std::string sourceUrl, coverUrl;
-    if (!GetSongDetail(song.cid, sourceUrl, coverUrl, error)) return false;
+    DownloadSettings settings;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        settings = settings_;
+    }
+
+    // 已经下载过则直接复用，避免重复下载
+    std::wstring existing = FindLocalDownload(song);
+    if (!existing.empty()) {
+        if (settings.downloadLyrics) {
+            size_t dot = existing.find_last_of(L'.');
+            std::wstring lrc = (dot == std::wstring::npos) ? existing + L".lrc" : existing.substr(0, dot) + L".lrc";
+            if (GetFileAttributesW(lrc.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                std::string lyricUrl, src, cover;
+                if (GetSongDetailEx(song.cid, src, cover, lyricUrl, error) && !lyricUrl.empty()) {
+                    auto lres = common::HttpGet(common::Utf8ToWide(lyricUrl), 20000);
+                    if (lres.ok && !lres.body.empty()) common::WriteFileBytes(lrc, lres.body);
+                }
+            }
+        }
+        return true;
+    }
+
+    std::string sourceUrl, coverUrl, lyricUrl;
+    if (!GetSongDetailEx(song.cid, sourceUrl, coverUrl, lyricUrl, error)) return false;
     std::string ext = ExtensionFromUrl(sourceUrl, ".flac");
     common::EnsureDir(OutputDir());
     std::wstring title = common::Utf8ToWide(song.name);
-    std::wstring filename = common::SanitizeFileName(title + L" - " + song.ArtistsText() + common::Utf8ToWide(ext));
-    std::wstring filepath = common::JoinPath(OutputDir(), filename);
+    std::wstring baseName = common::SanitizeFileName(title + L" - " + song.ArtistsText());
+    std::wstring filepath = common::JoinPath(OutputDir(), baseName + common::Utf8ToWide(ext));
+
+    common::DownloadOptions options;
+    options.threads = settings.threads;
+    options.resume = settings.resume;
 
     int lastPct = -1;
-    if (!common::HttpDownloadFile(common::Utf8ToWide(sourceUrl), filepath,
+    if (!common::HttpDownloadFileEx(common::Utf8ToWide(sourceUrl), filepath, options,
             [&](uint64_t done, uint64_t total) {
                 if (progress && total > 0) {
                     int pct = static_cast<int>(done * 100 / total);
                     if (pct != lastPct) { lastPct = pct; progress(pct); }
                 }
-            }, error)) {
+            }, error, 180000)) {
         return false;
     }
 
     RememberDownload(song.cid, filepath);
+
+    if (settings.downloadLyrics && !lyricUrl.empty()) {
+        auto lres = common::HttpGet(common::Utf8ToWide(lyricUrl), 20000);
+        if (lres.ok && !lres.body.empty()) {
+            common::WriteFileBytes(common::JoinPath(OutputDir(), baseName + L".lrc"), lres.body);
+        }
+    }
 
     if (coverUrl.empty()) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -253,6 +298,69 @@ bool Downloader::DownloadSong(const Song& song, std::function<void(int)> progres
     }
     std::string tagError;
     metadata::WriteMetadata(filepath, ext, title, song.ArtistsText(), common::Utf8ToWide(song.albumName), coverData, tagError);
+    return true;
+}
+
+void Downloader::SetDownloadSettings(const DownloadSettings& settings) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    settings_ = settings;
+}
+
+DownloadSettings Downloader::GetDownloadSettings() const {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    return settings_;
+}
+
+std::wstring Downloader::Find7zaPath() {
+    std::wstring local = common::JoinPath(common::GetExeDir(), L"7za.exe");
+    if (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES) return local;
+    std::wstring appdata = common::JoinPath(common::GetAppDataDir(), L"7za.exe");
+    if (GetFileAttributesW(appdata.c_str()) != INVALID_FILE_ATTRIBUTES) return appdata;
+    wchar_t found[32768] = {};
+    if (SearchPathW(nullptr, L"7za.exe", nullptr, ARRAYSIZE(found), found, nullptr)) return found;
+    return {};
+}
+
+bool Downloader::CreateArchive(const std::wstring& zipPath, const std::vector<std::wstring>& files, std::string& error) {
+    if (files.empty()) { error = "没有需要打包的文件"; return false; }
+    std::wstring tool = Find7zaPath();
+    if (tool.empty()) { error = "未找到内置的 7za.exe"; return false; }
+
+    wchar_t full[32768] = {};
+    std::wstring absZip = zipPath;
+    if (GetFullPathNameW(zipPath.c_str(), ARRAYSIZE(full), full, nullptr)) absZip = full;
+
+    std::vector<std::wstring> absFiles;
+    absFiles.reserve(files.size());
+    for (const auto& f : files) {
+        wchar_t fbuf[32768] = {};
+        if (GetFullPathNameW(f.c_str(), ARRAYSIZE(fbuf), fbuf, nullptr)) absFiles.emplace_back(fbuf);
+        else absFiles.push_back(f);
+    }
+
+    size_t slash = absZip.find_last_of(L"\\/");
+    std::wstring workdir = (slash == std::wstring::npos) ? common::GetExeDir() : absZip.substr(0, slash);
+    common::EnsureDir(workdir);
+
+    // 极限压缩 + 由 7za 按 CPU 核心数自动分配线程
+    std::wstring cmd = L"\"" + tool + L"\" a -tzip -mx=9 -mmt=on -y \"" + absZip + L"\"";
+    for (const auto& f : absFiles) cmd += L" \"" + f + L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        workdir.c_str(), &si, &pi)) {
+        error = "启动 7za.exe 失败: " + std::to_string(GetLastError());
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 600000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (code != 0) { error = "7za.exe 返回错误码 " + std::to_string(code); return false; }
+    if (GetFileAttributesW(absZip.c_str()) == INVALID_FILE_ATTRIBUTES) { error = "压缩包未生成"; return false; }
     return true;
 }
 

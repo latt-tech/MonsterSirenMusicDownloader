@@ -44,11 +44,19 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct DownloadSettings {
+    int threads = 4;          // 多线程分片下载线程数
+    bool resume = true;       // 断点续传
+    bool downloadLyrics = true;  // 同时下载歌词
+};
+
 class Downloader {
 public:
     Downloader();
     std::vector<Song> GetSongs(std::string& error);
     bool GetSongDetail(const std::string& cid, std::string& sourceUrl, std::string& coverUrl, std::string& error);
+    bool GetSongDetailEx(const std::string& cid, std::string& sourceUrl, std::string& coverUrl,
+                         std::string& lyricUrl, std::string& error);
     bool DownloadSong(const Song& song, std::function<void(int)> progress, std::string& error);
     bool PreviewSong(const Song& song, std::string& error);
     bool EnsurePreviewFile(const Song& song, std::wstring& outPath, bool& fromDownload, bool& fromCache, std::string& error);
@@ -57,6 +65,10 @@ public:
     bool GetAlbumCovers(std::map<std::string, std::string>& albumCidToUrl, std::string& error);
     void SetAlbumCovers(const std::map<std::string, std::string>& albumCidToUrl);
     static std::wstring CoverCacheDir();
+    static std::wstring Find7zaPath();
+    bool CreateArchive(const std::wstring& zipPath, const std::vector<std::wstring>& files, std::string& error);
+    void SetDownloadSettings(const DownloadSettings& settings);
+    DownloadSettings GetDownloadSettings() const;
     void StopPreview();
     void CleanTempFiles();
 
@@ -67,10 +79,11 @@ public:
 private:
     void RememberDownload(const std::string& cid, const std::wstring& path);
     VlcPlayer player_;
-    std::mutex cacheMutex_;
+    mutable std::mutex cacheMutex_;
     std::map<std::string, std::wstring> localFiles_;
     std::map<std::string, std::string> albumCovers_;
     std::atomic<bool> isDownloading_{false};
+    DownloadSettings settings_;
 };
 
 } // namespace dl
