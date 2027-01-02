@@ -123,7 +123,9 @@ MonsterSirenDownloader.exe --download-all --tracks 1-50 --threads 8
 
 推荐前往仓库的 **Releases** 页面下载安装包：
 
-> 版本号格式为 `v<基础版本>-autoBuildNN`（例如 `v1.0-autoBuild01`）：基础版本取自 tag 或手动触发时填写的版本，**构建号每次发布自动 +1**，因此同一个基础版本下的每次 CI 发布都有独立的 Release 与安装包文件名。
+> 版本号格式为 `v<基础版本>-autoBuildNN`（例如 `v1.0-autoBuild01`）：基础版本取自 tag、手动触发时填写的版本，推 `main` 时默认 `1.0`；**每次发布构建号自动 +1**。
+>
+> **触发规则**：推送 `main`、推送任意 tag、在 Actions 页面手动运行工作流，都会编译并发布 Release；Pull Request 只编译验证、不发布。注意远端已有的旧 tag 仍指向旧提交，修改工作流后请直接推 `main`（或手动运行），不要为了触发发布去重推旧 tag。
 
 - `MonsterSirenDownloader-Setup-<版本号>.exe`：
   - 基于 **Inno Setup 7** 制作，**简体中文界面 + 强制深色模式**。

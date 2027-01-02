@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "安装包版本号（默认 1.0.0）"
+        description: "基础版本号（默认 1.0，Release 会自动追加 -autoBuildNN）"
         required: false
-        default: "1.0.0"
+        default: "1.0"
 
 permissions:
   contents: write
@@ -113,17 +113,17 @@ jobs:
           DISPATCH_VERSION: ${{ github.event.inputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 基础版本：tag 用 tag 名（refs/tags/v1.0 → 1.0）；手动触发用 inputs.version；普通 push 默认 1.0.0
+          # 基础版本：tag 用 tag 名（refs/tags/v1.0 → 1.0）；手动触发用 inputs.version；推 main 默认 1.0
           if ($env:GITHUB_REF -like "refs/tags/*") {
             $ver = ($env:GITHUB_REF -replace '^refs/tags/', '') -replace '^[vV]', ''
           } elseif ($env:DISPATCH_VERSION) {
             $ver = $env:DISPATCH_VERSION
           } else {
-            $ver = "1.0.0"
+            $ver = "1.0"
           }
           # 去掉 tag 上可能已经带过的 -autoBuildNN，避免后缀叠加
           $ver = $ver -replace '-autoBuild\d+$', ''
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0" }
 
           # build 号：取已有 Release 中最大的 autoBuildNN 再 +1（首个版本即 autoBuild01）
           $max = 0
@@ -185,8 +185,8 @@ jobs:
             build/7za.exe
           if-no-files-found: error
 
-      - name: 打 Tag / 手动触发时自动发布 Release
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+      - name: 自动发布 Release（推 main / 推 tag / 手动触发都会发布，PR 不发布）
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
